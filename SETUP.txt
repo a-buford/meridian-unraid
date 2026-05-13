@@ -1,0 +1,365 @@
+================================================================================
+MERIDIAN ON UNRAID — INSTALL & UNINSTALL GUIDE
+================================================================================
+What it is:
+  Meridian is a local proxy that exposes an Anthropic-compatible API (and an
+  OpenAI-compatible API) on your Unraid box. Instead of charging per-token API
+  fees, it routes requests through your Claude Pro/Max subscription quota using
+  the official Claude Code SDK + OAuth.
+
+  Result: any tool that speaks Anthropic's or OpenAI's API (Claude Code, Cline,
+  Aider, OpenCode, Crush, Open WebUI, etc.) can use your Claude subscription
+  by pointing at http://<unraid>:3456.
+
+Source repo:  https://github.com/rynfar/meridian
+Wiki:         https://wiki.serversatho.me/en/meridian
+
+Server used in this guide:  <UNRAID_SERVER>  (LAN IP <SERVER_IP>)
+All paths assume Unraid conventions; adjust if your appdata lives elsewhere.
+
+================================================================================
+PART A — INSTALL
+================================================================================
+
+--------------------------------------------------------------------------------
+STEP 0 — Pre-flight (verify nothing is going to collide)
+--------------------------------------------------------------------------------
+SSH into Unraid, then run:
+
+    ls -la /mnt/user/appdata/meridian 2>/dev/null
+    ls -la /mnt/user/appdata/dockge/stacks/meridian 2>/dev/null
+    ss -tlnp | grep ':3456' || echo "port 3456 is free"
+    df -h /mnt/user/appdata
+    docker images | grep -i meridian || echo "no existing meridian image"
+
+Proceed only if:
+  - the two `ls` commands return nothing (paths are empty/unused)
+  - port 3456 is free
+  - you have at least ~3 GB free on appdata
+  - no existing `meridian` image is shown
+
+--------------------------------------------------------------------------------
+STEP 1 — Install Dockge (recommended)
+--------------------------------------------------------------------------------
+1. Unraid WebUI -> Apps tab -> search "Dockge" -> Install
+2. Stacks Dir:  /mnt/user/appdata/dockge/stacks
+3. Data Dir:    /mnt/user/appdata/dockge/data
+4. Apply, then open the Dockge WebUI from the Docker tab.
+
+(If you skip Dockge, you can deploy with plain `docker compose` instead.)
+
+--------------------------------------------------------------------------------
+STEP 2 — Download source and build the image
+--------------------------------------------------------------------------------
+This downloads the source code and compiles it into a Docker image.
+Does NOT touch any existing container, share, or image.
+
+    mkdir -p /mnt/user/appdata/dockge/stacks
+    cd /mnt/user/appdata/dockge/stacks
+    git clone https://github.com/rynfar/meridian.git
+    cd meridian
+    docker build -t meridian:latest .
+
+If `git: command not found`: install the NerdTools plugin from Community Apps
+and enable `git`, or download the repo zip from GitHub manually and extract to
+/mnt/user/appdata/dockge/stacks/meridian/.
+
+First build takes 3-5 minutes. Verify when done:
+
+    docker images | grep meridian
+
+You should see:  meridian   latest   <id>   ...
+
+--------------------------------------------------------------------------------
+STEP 3 — Create the credential folder
+--------------------------------------------------------------------------------
+Brand-new folder. Scoped commands only — does not recurse into other appdata.
+
+    mkdir -p /mnt/user/appdata/meridian/claude-auth
+    chown -R 1000:1000 /mnt/user/appdata/meridian/claude-auth
+    chmod 700 /mnt/user/appdata/meridian/claude-auth
+
+UID 1000 matches the `claude` user inside the container. On Unraid, UID 1000
+typically maps to the `admin` user — that's normal.
+
+--------------------------------------------------------------------------------
+STEP 4 — One-time Claude OAuth login
+--------------------------------------------------------------------------------
+Spin up a throwaway container (--rm auto-deletes it on exit), log in, exit.
+Only `.credentials.json` persists, in the folder you created in Step 3.
+
+    cd /mnt/user/appdata/meridian
+    docker run --rm -it \
+      --user claude \
+      --entrypoint /bin/sh \
+      -v "$(pwd)/claude-auth:/home/claude/.claude" \
+      meridian:latest
+
+Inside the container shell:
+
+    claude
+
+Then in the Claude Code wizard:
+  1. Pick a theme (Enter accepts the default).
+  2. "Trust this folder?" -> Yes.
+  3. "Select login method:" -> 1. Claude account with subscription
+  4. Copy the OAuth URL it prints, open it in your laptop browser.
+  5. Sign in to Claude Pro/Max -> Authorize.
+  6. Copy the returned code, paste it back at the container prompt, Enter.
+  7. Once you see "Welcome back" / a normal prompt, type /exit (or Ctrl+C twice).
+  8. Type `exit` to leave the container shell.
+
+Verify:
+    ls -la /mnt/user/appdata/meridian/claude-auth/.credentials.json
+
+Expected:
+    -rw------- 1 admin 1000 ... .credentials.json
+
+--------------------------------------------------------------------------------
+STEP 5 — Generate API key + create the Dockge stack
+--------------------------------------------------------------------------------
+Generate a strong shared secret:
+
+    openssl rand -hex 32
+
+Copy the 64-character hex string and SAVE IT in your password manager —
+you'll need it again in Step 7 for client config.
+
+In Dockge -> "+ Compose" -> name the stack `meridian` -> paste this YAML,
+replacing REPLACE_WITH_LONG_RANDOM with the hex string you just generated:
+
+----------------------------- compose.yaml -----------------------------
+services:
+  meridian:
+    image: meridian:latest
+    container_name: meridian
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - MERIDIAN_HOST=0.0.0.0
+      - MERIDIAN_PORT=3456
+      - MERIDIAN_API_KEY=REPLACE_WITH_LONG_RANDOM
+      - MERIDIAN_MAX_CONCURRENT=10
+      - CLAUDE_PROXY_PASSTHROUGH=1
+    ports:
+      - "3456:3456"
+    volumes:
+      - /mnt/user/appdata/meridian/claude-auth:/home/claude/.claude
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3456/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+------------------------------------------------------------------------
+
+Click Save. (Don't Start yet.)
+
+--------------------------------------------------------------------------------
+STEP 6 — Deploy and verify
+--------------------------------------------------------------------------------
+In Dockge, click Start on the meridian stack. Wait ~10-20 seconds for the
+status badge to flip to `running`, then ~30 more for the healthcheck to mark
+it `healthy`.
+
+Verify from Unraid SSH:
+
+    curl -s http://localhost:3456/health
+    curl -s http://localhost:3456/v1/models -H "x-api-key: YOUR_API_KEY" | head -c 500
+    docker logs meridian --tail 80
+
+You should see {"ok":true}, a list of Claude models, and a startup log line
+like "listening on 0.0.0.0:3456".
+
+--------------------------------------------------------------------------------
+STEP 7 — Point clients at Meridian
+--------------------------------------------------------------------------------
+Meridian serves two protocols on port 3456:
+  - Anthropic-compatible at http://<unraid>:3456
+  - OpenAI-compatible    at http://<unraid>:3456/v1
+
+A) Anthropic-compatible tools (Claude Code, Cline, Aider, OpenCode, Crush)
+   Add to ~/.zshrc or ~/.bashrc on your client machine:
+
+       export ANTHROPIC_API_KEY="YOUR_API_KEY_FROM_STEP_5"
+       export ANTHROPIC_BASE_URL="http://<SERVER_IP>:3456"
+
+B) Open WebUI
+   Settings -> Connections -> OpenAI API -> Add Connection:
+     URL:           http://<SERVER_IP>:3456/v1
+     Auth:          Bearer  + YOUR_API_KEY_FROM_STEP_5
+     Provider Type: OpenAI
+     API Type:      Chat Completions
+     Model IDs:     leave empty (auto-discover)
+
+C) VS Code Cline / Continue
+   API Provider:    Anthropic
+   API Key:         YOUR_API_KEY_FROM_STEP_5
+   Custom Base URL: http://<SERVER_IP>:3456
+
+D) Aider
+       aider --anthropic-api-key "YOUR_API_KEY" \
+             --openai-api-base "http://<SERVER_IP>:3456"
+
+Tailscale tip: use your Unraid Tailscale machine name (e.g.
+http://<unraid-server>:3456) so it works from anywhere on your tailnet without
+exposing the port to the public internet.
+
+--------------------------------------------------------------------------------
+STEP 8 — Updating Meridian later
+--------------------------------------------------------------------------------
+When a new version drops:
+
+    cd /mnt/user/appdata/dockge/stacks/meridian
+    git pull
+    docker build -t meridian:latest .
+
+Then in Dockge, hit Update (or Stop -> Start) on the meridian stack. The
+claude-auth bind mount persists, so no re-login is needed.
+
+--------------------------------------------------------------------------------
+STEP 9 — Optional: quota visibility
+--------------------------------------------------------------------------------
+    curl -s http://localhost:3456/v1/oauth/usage \
+        -H "x-api-key: YOUR_API_KEY" | jq
+
+Wire that into Wazuh / Grafana / a cron job if you want passive monitoring.
+
+================================================================================
+PART B — TROUBLESHOOTING
+================================================================================
+
+Port 3456 already in use:
+  Edit compose, change "3456:3456" to "3460:3456" (or any free port), redeploy,
+  and use the new port in Step 7 client configs.
+
+`docker logs meridian` shows permission denied on .credentials.json:
+  Re-run Step 3's chown:
+      chown -R 1000:1000 /mnt/user/appdata/meridian/claude-auth
+
+Build fails with bun/install error:
+      docker build --no-cache -t meridian:latest .
+
+Clients get 401 unauthorized:
+  Mismatch between MERIDIAN_API_KEY in compose and the key clients are sending.
+  Confirm both ends match exactly.
+
+Open WebUI shows no models after saving connection:
+  - URL must end in /v1 (e.g. http://<SERVER_IP>:3456/v1)
+  - Test from the host: curl http://<SERVER_IP>:3456/v1/models -H "Authorization: Bearer YOUR_KEY"
+
+Container running but every request hangs:
+  OAuth token may have expired and refresh failed. Re-run Step 4 to refresh
+  .credentials.json, then restart the stack.
+
+================================================================================
+PART C — UNINSTALL (full removal)
+================================================================================
+This removes EVERYTHING this guide installed: container, image, source code,
+credentials, and the Dockge stack. Run as root on Unraid via SSH.
+
+--------------------------------------------------------------------------------
+STEP U1 — Stop and remove the container
+--------------------------------------------------------------------------------
+Option A (via Dockge):
+  Open the meridian stack -> click Stop -> click Delete.
+  Dockge removes the container and the compose file.
+
+Option B (CLI, if you skipped Dockge or Dockge is gone):
+    docker stop meridian
+    docker rm meridian
+
+Verify:
+    docker ps -a | grep meridian   # should return nothing
+
+--------------------------------------------------------------------------------
+STEP U2 — Remove the Docker image
+--------------------------------------------------------------------------------
+    docker rmi meridian:latest
+
+If it complains about dangling intermediate layers from the build:
+    docker image prune -f
+
+Verify:
+    docker images | grep meridian   # should return nothing
+
+--------------------------------------------------------------------------------
+STEP U3 — Delete credentials and source code
+--------------------------------------------------------------------------------
+WARNING: This deletes your Claude OAuth credentials and the cloned source.
+You will have to redo Steps 2 and 4 if you ever reinstall.
+
+    rm -rf /mnt/user/appdata/meridian
+    rm -rf /mnt/user/appdata/dockge/stacks/meridian
+
+If you also created a Dockge stack folder named `meridian` (the YAML-only
+folder Dockge auto-creates separate from the cloned source):
+
+    rm -rf /mnt/user/appdata/dockge/stacks/meridian-stack 2>/dev/null
+    # (path varies — check your Dockge stacks dir for any meridian-named folder)
+
+--------------------------------------------------------------------------------
+STEP U4 — Revoke the OAuth token on Anthropic's side (recommended)
+--------------------------------------------------------------------------------
+Even after deleting .credentials.json locally, the token on Claude's servers
+is still valid until it expires. To revoke it immediately:
+
+  1. Go to https://claude.ai/settings/profile
+  2. Find "Connected applications" / "Active sessions"
+  3. Revoke the "Claude Code" session you authorized in Step 4.
+
+This ensures no leaked copy of .credentials.json (e.g. in old backups) can be
+used against your subscription.
+
+--------------------------------------------------------------------------------
+STEP U5 — Remove client-side env vars
+--------------------------------------------------------------------------------
+On any machine where you set ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY in Step 7,
+edit ~/.zshrc or ~/.bashrc and remove those export lines. Then:
+
+    unset ANTHROPIC_BASE_URL
+    unset ANTHROPIC_API_KEY
+
+Or just open a new terminal.
+
+In Open WebUI: Settings -> Connections -> delete the meridian connection.
+In VS Code (Cline/Continue): clear the custom base URL in extension settings.
+
+--------------------------------------------------------------------------------
+STEP U6 — (Optional) Uninstall Dockge
+--------------------------------------------------------------------------------
+Only if you don't use Dockge for anything else:
+  - Unraid WebUI -> Docker tab -> stop and remove the Dockge container.
+  - Apps -> uninstall Dockge.
+  - rm -rf /mnt/user/appdata/dockge
+
+--------------------------------------------------------------------------------
+STEP U7 — Verify clean state
+--------------------------------------------------------------------------------
+    docker ps -a | grep meridian              # nothing
+    docker images | grep meridian             # nothing
+    ls /mnt/user/appdata/meridian 2>/dev/null # nothing
+    ss -tlnp | grep ':3456'                   # nothing (port freed)
+
+If all four return empty, removal is complete.
+
+================================================================================
+QUICK REFERENCE
+================================================================================
+Source path:        /mnt/user/appdata/dockge/stacks/meridian
+Credentials path:   /mnt/user/appdata/meridian/claude-auth
+Image name:         meridian:latest
+Container name:     meridian
+Listen port:        3456 (LAN/Tailscale only — never expose to public internet)
+Auth required:      MERIDIAN_API_KEY (set in compose, matched in client config)
+
+Anthropic endpoint: http://<SERVER_IP>:3456
+OpenAI endpoint:    http://<SERVER_IP>:3456/v1
+Health endpoint:    http://<SERVER_IP>:3456/health
+
+To restart:         Dockge -> Stop -> Start, OR  docker restart meridian
+To see logs:        docker logs meridian --tail 100 -f
+To re-auth Claude:  redo Step 4
+
+================================================================================
+END OF GUIDE
+================================================================================
